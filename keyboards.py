@@ -389,6 +389,9 @@ def get_admin_panel_kb(perms: dict | None = None) -> InlineKeyboardMarkup:
             row_extra.append(InlineKeyboardButton(text="📋 Resepshn ro‘yxati", callback_data="admin_reception_list"))
         if row_extra:
             buttons.append(row_extra)
+        buttons.append([
+            InlineKeyboardButton(text="📥 Baza (Excel)", callback_data="admin_export")
+        ])
 
     if perms.get("can_broadcast"):
         buttons.append([

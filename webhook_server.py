@@ -1,3 +1,5 @@
+import asyncio
+from datetime import datetime, timedelta, timezone
 import html
 import logging
 import os
@@ -7,9 +9,11 @@ from aiogram import Bot
 
 from config import ADMIN_IDS, ADMIN_GROUP_ID, CHATPLACE_WEBHOOK_SECRET
 import database
+import google_sheets
 from keyboards import get_admin_appointment_kb
 
 logger = logging.getLogger(__name__)
+UZ_TZ = timezone(timedelta(hours=5))
 
 
 def normalize_phone(phone: str) -> str:
@@ -51,7 +55,7 @@ async def health_check_handler(request: web.Request) -> web.Response:
 async def chatplace_webhook_handler(request: web.Request) -> web.Response:
     """
     ChatPlace.io Pro dan Instagram Direct arizalarini qabul qiluvchi webhook.
-    Kutilayotgan JSON: {"name": "...", "phone": "...", "problem": "..."}
+    Kutilayotgan JSON: {"name": "...", "phone": "...", "problem": "...", "username": "..."}
     """
     if not _verify_chatplace_secret(request):
         return web.json_response({"ok": False, "error": "Unauthorized"}, status=401)
@@ -65,6 +69,14 @@ async def chatplace_webhook_handler(request: web.Request) -> web.Response:
     raw_phone = str(data.get("phone") or data.get("phone_number") or "Kiritilmagan").strip()
     phone = normalize_phone(raw_phone)
     problem = str(data.get("problem") or data.get("service") or "Ko'rsatilmagan").strip()
+    raw_username = str(
+        data.get("username")
+        or data.get("instagram")
+        or data.get("instagram_username")
+        or ""
+    ).strip()
+    username_clean = raw_username.lstrip("@").strip()
+    instagram_display = f"@{username_clean}" if username_clean else "Kiritilmagan"
 
     try:
         # Oxirgi 24 soat ichida aynan shu telefon raqamdan ariza tushgan bo'lsa, dublikat ochmasdan yangilaymiz
@@ -75,7 +87,8 @@ async def chatplace_webhook_handler(request: web.Request) -> web.Response:
                     app_id=existing["id"],
                     patient_name=name,
                     service=problem,
-                    notes="Instagram Direct (ChatPlace - yangilandi)"
+                    notes="Instagram Direct (ChatPlace - yangilandi)",
+                    username=username_clean
                 )
                 return web.json_response(
                     {"ok": True, "appointment_id": existing["id"], "deduplicated": True},
@@ -90,7 +103,8 @@ async def chatplace_webhook_handler(request: web.Request) -> web.Response:
             appointment_time="Ma'muriyat belgilaydi",
             region="Bulung'ur",
             notes="Instagram Direct (ChatPlace)",
-            source="Instagram (ChatPlace)"
+            source="Instagram (ChatPlace)",
+            username=username_clean
         )
     except Exception as e:
         logger.error(f"ChatPlace arizasini bazaga saqlashda xatolik: {e}")
@@ -102,11 +116,17 @@ async def chatplace_webhook_handler(request: web.Request) -> web.Response:
         safe_phone = html.escape(phone)
         safe_problem = html.escape(problem)
         tel_clean = re.sub(r"[^\d+]", "", phone) or phone
+        if username_clean:
+            safe_ig = html.escape(username_clean)
+            ig_line = f"📱 <b>Instagram:</b> <a href=\"https://instagram.com/{safe_ig}\">@{safe_ig}</a>\n"
+        else:
+            ig_line = "📱 <b>Instagram:</b> Kiritilmagan\n"
 
         admin_text = (
             f"🆕 <b>Instagram Direct’dan yangi ariza (ChatPlace)!</b>\n"
             f"👤 <b>Ismi:</b> {safe_name}\n"
             f"📞 <b>Tel:</b> <a href=\"tel:{html.escape(tel_clean)}\">{safe_phone}</a>\n"
+            f"{ig_line}"
             f"🩺 <b>Muammo:</b> {safe_problem}\n"
             f"🆔 <b>Ariza:</b> #A-{app_id}"
         )
@@ -127,6 +147,24 @@ async def chatplace_webhook_handler(request: web.Request) -> web.Response:
                 await database.save_admin_appointment_message(app_id, chat_id, sent.message_id)
             except Exception as e:
                 logger.warning(f"ChatPlace arizasini admin ({chat_id}) ga yuborishda xatolik: {e}")
+
+    crm_payload = {
+        "id": app_id,
+        "date": datetime.now(UZ_TZ).strftime("%d.%m.%Y %H:%M"),
+        "patient_name": name,
+        "phone_number": phone,
+        "service": problem,
+        "instagram": instagram_display if username_clean else "",
+        "operator": "",
+        "call_status": "Yangi",
+        "appointment_time": "Ma'muriyat belgilaydi",
+        "visited_clinic": "",
+        "notes": "Instagram Direct (ChatPlace)",
+        "status": "Kutilmoqda",
+        "user_id": 0,
+        "source": "Instagram (ChatPlace)",
+    }
+    asyncio.create_task(google_sheets.append_lead_to_google_sheet(crm_payload))
 
     return web.json_response({"ok": True, "appointment_id": app_id}, status=200)
 

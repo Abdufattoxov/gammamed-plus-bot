@@ -143,6 +143,7 @@ async def init_db():
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS appointment_date_iso TEXT;",
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS appointment_slot TEXT;",
                 "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS source TEXT DEFAULT 'Telegram Bot';",
+                "ALTER TABLE appointments ADD COLUMN IF NOT EXISTS username TEXT;",
             ]
             for stmt in appt_migrations_pg:
                 await conn.execute(stmt)
@@ -260,6 +261,7 @@ async def init_db():
                 "appointment_date_iso": "TEXT",
                 "appointment_slot": "TEXT",
                 "source": "TEXT DEFAULT 'Telegram Bot'",
+                "username": "TEXT",
             }
             for col_name, col_def in appt_migrations_sqlite.items():
                 if col_name not in existing_appt_cols:
@@ -338,7 +340,8 @@ async def create_appointment(
     notes: str = "",
     appointment_date_iso: str = "",
     appointment_slot: str = "",
-    source: str = "Telegram Bot"
+    source: str = "Telegram Bot",
+    username: str = ""
 ) -> int:
     """Yangi qabul arizasini bazaga kiritish"""
     full_notes = f"Qabul vaqti: {appointment_time}" if not notes else f"Qabul: {appointment_time} | {notes}"
@@ -349,21 +352,21 @@ async def create_appointment(
             row_id = await conn.fetchval("""
                 INSERT INTO appointments (
                     user_id, service, region, patient_name, phone_number,
-                    notes, status, payment_status, appointment_date_iso, appointment_slot, source
+                    notes, status, payment_status, appointment_date_iso, appointment_slot, source, username
                 )
-                VALUES ($1, $2, $3, $4, $5, $6, 'Kutilmoqda', 'unpaid', $7, $8, $9)
+                VALUES ($1, $2, $3, $4, $5, $6, 'Kutilmoqda', 'unpaid', $7, $8, $9, $10)
                 RETURNING id;
-            """, user_id, service, region, patient_name, phone_number, full_notes, appointment_date_iso, appointment_slot, source)
+            """, user_id, service, region, patient_name, phone_number, full_notes, appointment_date_iso, appointment_slot, source, username)
             return row_id
     else:
         async with aiosqlite.connect(DATABASE_NAME) as db:
             cursor = await db.execute("""
                 INSERT INTO appointments (
                     user_id, service, region, patient_name, phone_number,
-                    notes, status, payment_status, appointment_date_iso, appointment_slot, source
+                    notes, status, payment_status, appointment_date_iso, appointment_slot, source, username
                 )
-                VALUES (?, ?, ?, ?, ?, ?, 'Kutilmoqda', 'unpaid', ?, ?, ?)
-            """, (user_id, service, region, patient_name, phone_number, full_notes, appointment_date_iso, appointment_slot, source))
+                VALUES (?, ?, ?, ?, ?, ?, 'Kutilmoqda', 'unpaid', ?, ?, ?, ?)
+            """, (user_id, service, region, patient_name, phone_number, full_notes, appointment_date_iso, appointment_slot, source, username))
             await db.commit()
             return cursor.lastrowid
 
@@ -413,23 +416,29 @@ async def find_recent_appointment_by_phone(phone_number: str, hours: int = 24) -
                 return dict(row) if row else None
 
 
-async def update_chatplace_appointment(app_id: int, patient_name: str, service: str, notes: str):
+async def update_chatplace_appointment(app_id: int, patient_name: str, service: str, notes: str, username: str = ""):
     """Mavjud ChatPlace arizasini dublikat ochmasdan yangilash"""
     if is_postgres():
         pool = await get_pg_pool()
         async with pool.acquire() as conn:
             await conn.execute("""
                 UPDATE appointments
-                SET patient_name = $1, service = $2, notes = $3
-                WHERE id = $4;
-            """, patient_name, service, notes, app_id)
+                SET patient_name = $1,
+                    service = $2,
+                    notes = $3,
+                    username = COALESCE(NULLIF($4, ''), username)
+                WHERE id = $5;
+            """, patient_name, service, notes, username, app_id)
     else:
         async with aiosqlite.connect(DATABASE_NAME) as db:
             await db.execute("""
                 UPDATE appointments
-                SET patient_name = ?, service = ?, notes = ?
+                SET patient_name = ?,
+                    service = ?,
+                    notes = ?,
+                    username = COALESCE(NULLIF(?, ''), username)
                 WHERE id = ?
-            """, (patient_name, service, notes, app_id))
+            """, (patient_name, service, notes, username, app_id))
             await db.commit()
 
 
@@ -910,7 +919,7 @@ async def export_appointments_to_excel(filepath: str) -> str:
             """)
             all_records = await conn.fetch("""
                 SELECT id, client_number, created_at, notes, patient_name, phone_number,
-                       service, status, payment_status, rejection_reason, source
+                       service, username, status, payment_status, rejection_reason, source
                 FROM appointments
                 ORDER BY id DESC;
             """)
@@ -929,7 +938,7 @@ async def export_appointments_to_excel(filepath: str) -> str:
                 paid_rows = [dict(r) for r in await cursor.fetchall()]
             async with db.execute("""
                 SELECT id, client_number, created_at, notes, patient_name, phone_number,
-                       service, status, payment_status, rejection_reason, source
+                       service, username, status, payment_status, rejection_reason, source
                 FROM appointments
                 ORDER BY id DESC
             """) as cursor:
@@ -1039,6 +1048,7 @@ async def export_appointments_to_excel(filepath: str) -> str:
         "Bemor F.I.O.",
         "Telefon raqami",
         "Muammosi",
+        "Instagram",
         "Manbasi",
         "Holati",
         "To‘lov holati",
@@ -1059,6 +1069,8 @@ async def export_appointments_to_excel(filepath: str) -> str:
         created_str = created_val.strftime("%d.%m.%Y %H:%M") if isinstance(created_val, datetime) else str(created_val or "")[:16]
         cnum = row.get("client_number")
         num_str = f"№ {cnum}" if cnum is not None else "-"
+        raw_uname = str(row.get("username") or "").strip().lstrip("@")
+        uname_str = f"@{raw_uname}" if raw_uname else "-"
         ws2.append([
             row.get("id"),
             num_str,
@@ -1067,6 +1079,7 @@ async def export_appointments_to_excel(filepath: str) -> str:
             row.get("patient_name") or "",
             row.get("phone_number") or "",
             row.get("service") or "",
+            uname_str,
             row.get("source") or "Telegram Bot",
             row.get("status") or "",
             row.get("payment_status") or "unpaid",
@@ -1079,7 +1092,7 @@ async def export_appointments_to_excel(filepath: str) -> str:
             c.border = thin_border
             c.fill = row_fill
             c.alignment = Alignment(
-                horizontal="center" if col_num in (1, 2, 3, 6, 8, 10) else "left",
+                horizontal="center" if col_num in (1, 2, 3, 6, 8, 9, 11) else "left",
                 vertical="center"
             )
 
